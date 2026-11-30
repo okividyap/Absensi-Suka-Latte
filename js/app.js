@@ -3162,9 +3162,13 @@
     // I. MODAL ATUR CEPAT JADWAL 1 BULAN PENUH (MONTHLY ROSTER BULK)
     if (uiState.modal.type === "quick_weekly_schedule" || uiState.modal.type === "quick_monthly_schedule") {
       Core.assertManagerAccess("ModalQuickMonthlySchedule");
-      const offset = uiState.quickScheduleMonthOffset ?? (uiState.scheduleMonthOffset || 0);
       const tz = s.settings.operational_timezone || "Asia/Makassar";
       const parts = Core.getTimePartsInTimezone(Core.getServerNow(), tz);
+      let offset = uiState.quickScheduleMonthOffset;
+      if (offset === null || offset === undefined) {
+        offset = typeof uiState.scheduleMonthOffset === "number" ? uiState.scheduleMonthOffset : (Number(parts.dayNum) >= 28 ? 1 : 0);
+        uiState.quickScheduleMonthOffset = offset;
+      }
       const month = Views.getMonthCalendarRange ? Views.getMonthCalendarRange(parts.dateString, offset) : { days: [], label: "" };
       const activeEmployees = s.profiles.filter((p) => p.status !== "rejected" && p.status !== "inactive");
       const qDept = uiState.quickScheduleDeptFilter || "all";
@@ -3236,10 +3240,13 @@
                   </div>
                   <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
                     <button type="button" class="btn btn-outline btn-xs" data-action="quick-fill-week" data-preset="all-morning" style="background:#fff;padding:4px 8px;font-size:11px;font-weight:700;">
-                      🌅 Semua Shift Pagi
+                      🌅 Semua Shift Pagi (07:00–15:00)
                     </button>
-                    <button type="button" class="btn btn-outline btn-xs" data-action="quick-fill-week" data-preset="all-afternoon" style="background:#fff;padding:4px 8px;font-size:11px;font-weight:700;">
-                      🌇 Semua Shift Siang
+                    <button type="button" class="btn btn-outline btn-xs" data-action="quick-fill-week" data-preset="all-middle" style="background:#fff;padding:4px 8px;font-size:11px;font-weight:700;color:#d97706;border-color:#fde68a;">
+                      ☀️ Semua Shift Middle (12:00–20:00)
+                    </button>
+                    <button type="button" class="btn btn-outline btn-xs" data-action="quick-fill-week" data-preset="all-afternoon" style="background:#fff;padding:4px 8px;font-size:11px;font-weight:700;color:#4338ca;border-color:#c7d2fe;">
+                      🌇 Semua Shift Siang (14:30–22:30)
                     </button>
                     <button type="button" class="btn btn-outline btn-xs" data-action="quick-fill-week" data-preset="mon-fri-morning" style="background:#fff;padding:4px 8px;font-size:11px;font-weight:700;">
                       💼 Senin–Jumat Pagi, Libur Weekend
@@ -3249,6 +3256,9 @@
                     </button>
                     <button type="button" class="btn btn-outline btn-xs" data-action="quick-fill-week" data-preset="weekend-off" style="background:#fff;padding:4px 8px;font-size:11px;color:var(--rose-700);border-color:#fca5a5;">
                       🏖️ Set Libur Weekend (Sabtu &amp; Minggu)
+                    </button>
+                    <button type="button" class="btn btn-outline btn-xs" data-action="quick-fill-week" data-preset="all-off" style="background:#fff;padding:4px 8px;font-size:11px;color:var(--rose-700);border-color:#fca5a5;">
+                      🏖️ Semua Libur (Reset)
                     </button>
                   </div>
                 </div>
@@ -4348,6 +4358,7 @@
       const [by, bm] = parts.dateString.split("-").map(Number);
       uiState.scheduleMonthOffset = (ty - by) * 12 + (tm - bm);
       uiState.scheduleEmployeeFilter = employeeId;
+      uiState.scheduleDeptFilter = "all";
 
       await Core.refreshAllData();
       render();
@@ -4408,6 +4419,7 @@
       const [by, bm] = parts.dateString.split("-").map(Number);
       uiState.scheduleMonthOffset = (ty - by) * 12 + (tm - bm);
       uiState.scheduleEmployeeFilter = employeeId;
+      uiState.scheduleDeptFilter = "all";
 
       await Core.refreshAllData();
       render();
@@ -4473,9 +4485,23 @@
         uiState.scheduleMonthOffset = (ty - by) * 12 + (tm - bm);
       }
       uiState.scheduleEmployeeFilter = employeeId;
+      uiState.scheduleDeptFilter = "all";
+
+      // Pastikan navigasi mengarah ke tampilan jadwal jika dari tempat lain
+      if (uiState.activeNav !== "schedule" && uiState.activeNav !== "control_panel") {
+        uiState.activeNav = "schedule";
+      }
 
       await Core.refreshAllData();
       try { render(); } catch (rendErr) { console.warn("Post-schedule render non-fatal:", rendErr); }
+
+      setTimeout(() => {
+        const rosterHeading = document.getElementById("card-schedule-input-form") || document.querySelector(".schedule-roster-day-card");
+        if (rosterHeading && typeof rosterHeading.scrollIntoView === "function") {
+          rosterHeading.scrollIntoView({ behavior: "smooth", block: "start" });
+        }
+      }, 150);
+
       const emp = Core.state.profiles.find((p) => p.id === employeeId);
       showBanner(
         true,
@@ -6102,7 +6128,13 @@
 
       if (action === "open-quick-weekly-modal") {
         Core.assertManagerAccess("OpenQuickWeeklyModal");
-        uiState.quickScheduleMonthOffset = typeof uiState.scheduleMonthOffset === "number" ? uiState.scheduleMonthOffset : 0;
+        const tz = Core.state.settings.operational_timezone || "Asia/Makassar";
+        const parts = Core.getTimePartsInTimezone(Core.getServerNow(), tz);
+        let targetOffset = uiState.scheduleMonthOffset;
+        if (targetOffset === null || targetOffset === undefined) {
+          targetOffset = Number(parts.dayNum) >= 28 ? 1 : 0;
+        }
+        uiState.quickScheduleMonthOffset = targetOffset;
         uiState.modal = {
           type: "quick_weekly_schedule",
           employee_id: uiState.scheduleEmployeeFilter !== "all" ? uiState.scheduleEmployeeFilter : null,
@@ -6146,14 +6178,19 @@
         const selects = document.querySelectorAll(".quick-day-select");
         const s = Core.state;
         const morningShift = s.shifts.find((sh) => sh.name.toLowerCase().includes("pagi")) || s.shifts[0];
-        const afternoonShift = s.shifts.find((sh) => sh.name.toLowerCase().includes("siang")) || s.shifts[1] || s.shifts[0];
+        const middleShift = s.shifts.find((sh) => sh.name.toLowerCase().includes("middle")) || s.shifts[1] || s.shifts[0];
+        const afternoonShift = s.shifts.find((sh) => sh.name.toLowerCase().includes("siang")) || s.shifts[2] || s.shifts[1] || s.shifts[0];
 
         selects.forEach((sel, idx) => {
           const dayOfWeek = Number(sel.getAttribute("data-day-of-week") || "0");
           if (preset === "all-morning" && morningShift) {
             sel.value = morningShift.id;
+          } else if (preset === "all-middle" && middleShift) {
+            sel.value = middleShift.id;
           } else if (preset === "all-afternoon" && afternoonShift) {
             sel.value = afternoonShift.id;
+          } else if (preset === "all-off") {
+            sel.value = "off";
           } else if (preset === "mon-fri-morning") {
             if (dayOfWeek === 0 || dayOfWeek === 6) {
               sel.value = "off";

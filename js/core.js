@@ -613,7 +613,7 @@ window.SUKA_LATTE_CONFIG = {
         .order("date_start", { ascending: false }),
       state.supabase
         .from("work_schedules")
-        .select("*, employee:profiles(id, full_name, employee_code, department, role, email), shift:work_shifts(id, name, start_time, end_time), outlet:outlets(id, name)")
+        .select("*, employee:profiles!work_schedules_employee_id_fkey(id, full_name, employee_code, department, role, email), shift:work_shifts(id, name, start_time, end_time), outlet:outlets(id, name)")
         .order("schedule_date", { ascending: true }),
       state.supabase
         .from("shift_swap_requests")
@@ -659,7 +659,26 @@ window.SUKA_LATTE_CONFIG = {
     state.attendance = attRes.data || [];
     state.corrections = corrRes.data || [];
     state.holidaysAndLeaves = hlRes.data || [];
-    state.workSchedules = schedRes.data || [];
+
+    // Muat work_schedules dengan fallback otomatis jika embed dicegah oleh schema
+    let schedules = schedRes?.data || [];
+    if (!schedules || schedules.length === 0 || schedRes?.error) {
+      if (schedRes?.error) {
+        console.warn("Work schedules embed query notice, falling back to plain select:", schedRes.error);
+      }
+      try {
+        const { data: fallbackScheds, error: fbErr } = await state.supabase
+          .from("work_schedules")
+          .select("*")
+          .order("schedule_date", { ascending: true });
+        if (!fbErr && Array.isArray(fallbackScheds)) {
+          schedules = fallbackScheds;
+        }
+      } catch (fbCatch) {
+        console.warn("Fallback load work_schedules notice:", fbCatch);
+      }
+    }
+    state.workSchedules = schedules;
     state.shiftSwaps = swapRes?.data || [];
     state.shiftChecklists = chkRes?.data || [];
     state.shiftLogbooks = logRes?.data || [];
@@ -722,6 +741,41 @@ window.SUKA_LATTE_CONFIG = {
           state.profiles.push(...missingProfs);
         }
       } catch {}
+    }
+
+    // Pastikan seluruh karyawan yang memiliki jadwal kerja juga terdaftar di state.profiles
+    const missingSchedEmpIds = Array.from(
+      new Set(
+        (state.workSchedules || [])
+          .map((sc) => sc.employee_id)
+          .filter((id) => id && !state.profiles.some((p) => p.id === id))
+      )
+    );
+    if (missingSchedEmpIds.length > 0) {
+      try {
+        const { data: missingSchedProfs } = await state.supabase
+          .from("profiles")
+          .select("*")
+          .in("id", missingSchedEmpIds);
+        if (missingSchedProfs && missingSchedProfs.length) {
+          state.profiles.push(...missingSchedProfs);
+        }
+      } catch {}
+    }
+
+    // Hubungkan relasi employee, shift, dan outlet ke setiap item workSchedules
+    if (Array.isArray(state.workSchedules)) {
+      state.workSchedules.forEach((sc) => {
+        if (!sc.employee || typeof sc.employee !== "object") {
+          sc.employee = state.profiles.find((p) => p.id === sc.employee_id) || null;
+        }
+        if (!sc.shift || typeof sc.shift !== "object") {
+          sc.shift = sc.shift_id ? state.shifts.find((sh) => sh.id === sc.shift_id) || null : null;
+        }
+        if (!sc.outlet || typeof sc.outlet !== "object") {
+          sc.outlet = sc.outlet_id ? state.outlets.find((o) => o.id === sc.outlet_id) || state.outlets[0] : state.outlets[0];
+        }
+      });
     }
 
     // Buat Signed URL berumur pendek (5 menit) untuk foto bukti yang tampil
@@ -1433,6 +1487,36 @@ window.SUKA_LATTE_CONFIG = {
         "Penyimpanan jadwal bulanan timeout setelah 25 detik."
       );
       if (error) throw error;
+
+      // Update state.workSchedules in-place seketika agar UI langsung responsif
+      const emp = state.profiles.find((p) => p.id === employeeId);
+      for (const conf of dailyConfigs) {
+        const sh = conf.schedule_type === "off" ? null : state.shifts.find((s) => s.id === conf.shift_id) || null;
+        const outl = conf.outlet_id ? state.outlets.find((o) => o.id === conf.outlet_id) || state.outlets[0] : state.outlets[0];
+        const existingIdx = state.workSchedules.findIndex(
+          (s) => s.employee_id === employeeId && s.schedule_date === conf.date
+        );
+        const item = {
+          id: existingIdx >= 0 ? state.workSchedules[existingIdx].id : `sched-${employeeId}-${conf.date}`,
+          employee_id: employeeId,
+          schedule_date: conf.date,
+          shift_id: conf.schedule_type === "off" ? null : conf.shift_id,
+          outlet_id: outl?.id || null,
+          department: emp?.department || "bar",
+          schedule_type: conf.schedule_type || "work",
+          notes: conf.notes || null,
+          employee: emp || null,
+          shift: sh,
+          outlet: outl,
+        };
+        if (existingIdx >= 0) {
+          state.workSchedules[existingIdx] = { ...state.workSchedules[existingIdx], ...item };
+        } else {
+          state.workSchedules.push(item);
+        }
+      }
+      state.workSchedules.sort((a, b) => a.schedule_date.localeCompare(b.schedule_date));
+
       await refreshAllData();
       return data;
     } catch (err) {
