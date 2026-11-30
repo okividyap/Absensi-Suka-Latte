@@ -35,7 +35,7 @@
 
     // Filter Roster Jadwal Kerja
     scheduleWeekOffset: 0,
-    scheduleMonthOffset: 0,
+    scheduleMonthOffset: null, // null = auto-detect cerdas ke bulan aktif/mendatang yang memiliki jadwal
     scheduleTab: "mine", // "mine" | "team" | "calendar"
     scheduleEmployeeFilter: "all",
     scheduleDeptFilter: "all", // "all" | "bar" | "kitchen" | "manager"
@@ -4340,11 +4340,29 @@
         outlet_id: outletId,
         notes: notes || null,
       });
+
+      // Hitung month offset agar kalender langsung menampilkan bulan dari tanggal yang baru disimpan!
+      const tz = Core.state.settings.operational_timezone || "Asia/Makassar";
+      const parts = Core.getTimePartsInTimezone(Core.getServerNow(), tz);
+      const [ty, tm] = scheduleDate.split("-").map(Number);
+      const [by, bm] = parts.dateString.split("-").map(Number);
+      uiState.scheduleMonthOffset = (ty - by) * 12 + (tm - bm);
+      uiState.scheduleEmployeeFilter = employeeId;
+
+      await Core.refreshAllData();
       render();
+
+      setTimeout(() => {
+        const row = document.querySelector(`[data-date="${scheduleDate}"]`);
+        if (row && typeof row.scrollIntoView === "function") {
+          row.scrollIntoView({ behavior: "smooth", block: "center" });
+        }
+      }, 100);
+
       const emp = Core.state.profiles.find((p) => p.id === employeeId);
       showBanner(
         true,
-        `Jadwal kerja ${emp?.full_name || "karyawan"} tanggal ${scheduleDate} (${scheduleType === "off" ? "LIBUR" : "MASUK"}) berhasil disimpan.`
+        `✓ Jadwal kerja ${emp?.full_name || "karyawan"} tanggal ${scheduleDate} (${scheduleType === "off" ? "LIBUR" : "MASUK"}) berhasil disimpan!`
       );
     } catch (err) {
       if (btn) {
@@ -4383,6 +4401,15 @@
         notes: notes || null,
       });
       uiState.modal = null;
+
+      const tz = Core.state.settings.operational_timezone || "Asia/Makassar";
+      const parts = Core.getTimePartsInTimezone(Core.getServerNow(), tz);
+      const [ty, tm] = scheduleDate.split("-").map(Number);
+      const [by, bm] = parts.dateString.split("-").map(Number);
+      uiState.scheduleMonthOffset = (ty - by) * 12 + (tm - bm);
+      uiState.scheduleEmployeeFilter = employeeId;
+
+      await Core.refreshAllData();
       render();
       showBanner(true, "Perubahan jadwal kerja berhasil disimpan.");
     } catch (err) {
@@ -4434,11 +4461,25 @@
     try {
       await Core.bulkSaveMonthlySchedule(employeeId, daysData);
       uiState.modal = null;
+
+      // Sinkronkan bulan kalender ke bulan yang baru saja disimpan!
+      if (typeof uiState.quickScheduleMonthOffset === "number") {
+        uiState.scheduleMonthOffset = uiState.quickScheduleMonthOffset;
+      } else if (daysData[0]?.date) {
+        const tz = Core.state.settings.operational_timezone || "Asia/Makassar";
+        const parts = Core.getTimePartsInTimezone(Core.getServerNow(), tz);
+        const [ty, tm] = daysData[0].date.split("-").map(Number);
+        const [by, bm] = parts.dateString.split("-").map(Number);
+        uiState.scheduleMonthOffset = (ty - by) * 12 + (tm - bm);
+      }
+      uiState.scheduleEmployeeFilter = employeeId;
+
+      await Core.refreshAllData();
       try { render(); } catch (rendErr) { console.warn("Post-schedule render non-fatal:", rendErr); }
       const emp = Core.state.profiles.find((p) => p.id === employeeId);
       showBanner(
         true,
-        `✓ Jadwal 1 bulan penuh (${daysData.length} hari) untuk ${emp?.full_name || "karyawan"} berhasil diterapkan!`,
+        `✓ Jadwal 1 bulan penuh (${daysData.length} hari) untuk ${emp?.full_name || "karyawan"} berhasil diterapkan dan langsung aktif!`,
         6000
       );
     } catch (err) {
@@ -5991,6 +6032,35 @@
         if (dateInput) {
           dateInput.value = dateStr;
         }
+
+        const targetOffset = (dy - y) * 12 + (targetDate.getMonth() - (m - 1));
+        if (uiState.scheduleMonthOffset !== targetOffset) {
+          uiState.scheduleMonthOffset = targetOffset;
+          render();
+        }
+        return;
+      }
+
+      if (action === "prefill-schedule-date-emp") {
+        const dt = btn.getAttribute("data-date");
+        const empId = btn.getAttribute("data-empid");
+        uiState.prefilledScheduleDate = dt;
+        const tz = Core.state.settings.operational_timezone || "Asia/Makassar";
+        const parts = Core.getTimePartsInTimezone(Core.getServerNow(), tz);
+        const [y, m] = parts.dateString.split("-").map(Number);
+        const [ty, tm] = dt.split("-").map(Number);
+        uiState.scheduleMonthOffset = (ty - y) * 12 + (tm - m);
+        uiState.scheduleEmployeeFilter = empId || "all";
+        render();
+
+        setTimeout(() => {
+          const empSelect = document.getElementById("sched-emp-select");
+          if (empSelect && empId) empSelect.value = empId;
+          const dateInput = document.getElementById("sched-date-input");
+          if (dateInput && dt) dateInput.value = dt;
+          const formCard = document.getElementById("card-schedule-input-form");
+          if (formCard) formCard.scrollIntoView({ behavior: "smooth", block: "start" });
+        }, 80);
         return;
       }
 
@@ -6032,6 +6102,7 @@
 
       if (action === "open-quick-weekly-modal") {
         Core.assertManagerAccess("OpenQuickWeeklyModal");
+        uiState.quickScheduleMonthOffset = typeof uiState.scheduleMonthOffset === "number" ? uiState.scheduleMonthOffset : 0;
         uiState.modal = {
           type: "quick_weekly_schedule",
           employee_id: uiState.scheduleEmployeeFilter !== "all" ? uiState.scheduleEmployeeFilter : null,

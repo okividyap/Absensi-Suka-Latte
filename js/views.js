@@ -1608,9 +1608,10 @@ ${esc(rawText)}
 
     // Alih Shift Otomatis 30 Menit Sebelum Shift Mulai (Khusus Check In):
     // - Jika sudah check in hari ini, kunci ke shift transaksi check in (myToday.shift_id)
-    // - Jika belum check in, otomatis beralih ke shift rekomendasi jam WITA (H-30m) kecuali karyawan memilih manual di sesi ini
+    // - Jika ada jadwal resmi di roster Admin, prioritaskan shift jadwal tersebut!
+    // - Jika belum check in dan tidak ada jadwal roster, otomatis beralih ke shift rekomendasi jam WITA (H-30m)
     const myShift =
-      (Core.getEffectiveCheckInShift ? Core.getEffectiveCheckInShift(s.shifts, myToday) : null) ||
+      (Core.getEffectiveCheckInShift ? Core.getEffectiveCheckInShift(s.shifts, myToday, parts.dateString, u.id) : null) ||
       scheduledShift ||
       s.shifts.find((sh) => sh.id === u.shift_id) ||
       activeShifts[0] ||
@@ -1618,6 +1619,26 @@ ${esc(rawText)}
     const selectedShiftId = myShift ? myShift.id : u.shift_id;
     const { todayHolidays, myTodayApprovedLeave } = getHolidayAndLeaveSummary(parts.dateString, u.id);
     const stalePastAtt = Core.getMyStalePastAttendance ? Core.getMyStalePastAttendance(parts.dateString) : null;
+
+    // Hitung jadwal besok untuk anggota
+    const tomorrowParts = (function () {
+      const [y, m, d] = parts.dateString.split("-").map(Number);
+      const dt = new Date(y, m - 1, d + 1);
+      const dy = dt.getFullYear();
+      const dm = String(dt.getMonth() + 1).padStart(2, "0");
+      const dd = String(dt.getDate()).padStart(2, "0");
+      return {
+        dateStr: `${dy}-${dm}-${dd}`,
+        label: `${INDO_DAYS[dt.getDay()]}, ${dd} ${INDO_MONTHS_SHORT[dt.getMonth()]} ${dy}`,
+      };
+    })();
+    const myTomorrowSched = Core.getScheduleForDate(tomorrowParts.dateStr, u.id);
+    const tomorrowShift = myTomorrowSched?.shift_id
+      ? s.shifts.find((sh) => sh.id === myTomorrowSched.shift_id)
+      : myTomorrowSched?.schedule_type === "off"
+      ? null
+      : s.shifts.find((sh) => sh.id === u.shift_id) || s.shifts[0];
+    const isTomorrowOff = myTomorrowSched?.schedule_type === "off";
 
     return `
       ${renderAnnouncementsBanner(s, false)}
@@ -1667,6 +1688,32 @@ ${esc(rawText)}
             </div>`
           : ""
       }
+
+      <!-- INFORMASI JADWAL OPERASIONAL BESOK UNTUK KARYAWAN -->
+      <div class="card" style="margin-bottom:16px;background:linear-gradient(135deg, #f8fafc, #f1f5f9);border:1.5px solid #cbd5e1;padding:12px 16px;border-radius:14px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+          <div style="display:flex;align-items:center;gap:10px;">
+            <span style="font-size:24px;">🗓️</span>
+            <div>
+              <div style="font-size:11px;font-weight:800;color:var(--coffee-700);text-transform:uppercase;letter-spacing:0.04em;">
+                JADWAL KERJA ANDA BESOK (${esc(tomorrowParts.label)})
+              </div>
+              <div style="font-size:13.5px;font-weight:800;color:var(--coffee-950);margin-top:2px;">
+                ${
+                  isTomorrowOff
+                    ? `<span style="color:var(--rose-700);">🏖️ LIBUR (Day Off) — Anda tidak perlu absen masuk besok</span>`
+                    : tomorrowShift
+                    ? `<span>🌅 ${esc(tomorrowShift.name)} (${String(tomorrowShift.start_time).slice(0, 5)}–${String(tomorrowShift.end_time).slice(0, 5)} WITA)</span>`
+                    : `<span>📋 Shift Standar Profil</span>`
+                }
+              </div>
+            </div>
+          </div>
+          <button type="button" class="btn btn-outline btn-xs" data-action="nav" data-target="jadwal_saya" style="font-weight:700;">
+            Buka Roster 1 Bulan ›
+          </button>
+        </div>
+      </div>
 
       ${
         todayHolidays.length > 0
@@ -1991,9 +2038,45 @@ ${esc(rawText)}
     const u = s.currentUser;
     const tz = s.settings.operational_timezone || "Asia/Makassar";
     const parts = Core.getTimePartsInTimezone(Core.getServerNow(), tz);
-    const offset = uiState.scheduleMonthOffset || 0;
+
+    // Auto-detect bulan cerdas: jika belum disetel manual, dan hari ini akhir bulan (>=28) dengan jadwal bulan depan sudah siap
+    let offset = uiState.scheduleMonthOffset;
+    if (offset === null || offset === undefined) {
+      const nextMonthRange = getMonthCalendarRange(parts.dateString, 1);
+      const currMonthRange = getMonthCalendarRange(parts.dateString, 0);
+      const hasNext = s.workSchedules.some(
+        (sc) =>
+          (sc.employee_id === u.id || !sc.employee_id) &&
+          sc.schedule_date >= nextMonthRange.startDateStr &&
+          sc.schedule_date <= nextMonthRange.endDateStr
+      );
+      const hasCurr = s.workSchedules.some(
+        (sc) =>
+          (sc.employee_id === u.id || !sc.employee_id) &&
+          sc.schedule_date >= currMonthRange.startDateStr &&
+          sc.schedule_date <= currMonthRange.endDateStr
+      );
+      offset = (!hasCurr && hasNext) || (Number(parts.dayNum) >= 28 && hasNext) ? 1 : 0;
+      uiState.scheduleMonthOffset = offset;
+    }
+
     const month = getMonthCalendarRange(parts.dateString, offset);
     const subTab = uiState.scheduleTab || "mine";
+
+    // Hitung apakah ada jadwal di bulan depan jika bulan ini belum ada jadwal
+    const nextMonth = getMonthCalendarRange(parts.dateString, offset + 1);
+    const nextMonthSchedCount = s.workSchedules.filter(
+      (sc) =>
+        (sc.employee_id === u.id || !sc.employee_id) &&
+        sc.schedule_date >= nextMonth.startDateStr &&
+        sc.schedule_date <= nextMonth.endDateStr
+    ).length;
+    const currMonthSchedCount = s.workSchedules.filter(
+      (sc) =>
+        (sc.employee_id === u.id || !sc.employee_id) &&
+        sc.schedule_date >= month.startDateStr &&
+        sc.schedule_date <= month.endDateStr
+    ).length;
 
     // Hitung ringkasan statistik jadwal bulanan untuk karyawan aktif
     let totalWorkDays = 0;
@@ -2063,6 +2146,29 @@ ${esc(rawText)}
           </div>
         </div>
       </div>
+
+      <!-- BANNER JIKA BULAN DEPAN SUDAH ADA JADWAL -->
+      ${
+        currMonthSchedCount === 0 && nextMonthSchedCount > 0
+          ? `
+        <div class="card" style="margin-bottom:16px;background:linear-gradient(135deg, #1e1b4b, #312e81);border:1.5px solid #818cf8;color:#fff;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;padding:14px 16px;">
+          <div style="display:flex;align-items:center;gap:12px;">
+            <div style="font-size:28px;">📅</div>
+            <div>
+              <div style="font-size:14px;font-weight:800;color:#fef08a;">
+                Roster Jadwal Bulan Depan (${esc(nextMonth.label)}) Sudah Tersedia!
+              </div>
+              <div style="font-size:12px;color:#e0e7ff;margin-top:2px;">
+                Tersedia ${nextMonthSchedCount} jadwal Anda di bulan ${esc(nextMonth.label)}. Klik tombol di samping untuk langsung melihat roster lengkap.
+              </div>
+            </div>
+          </div>
+          <button type="button" class="btn btn-warning btn-sm" data-action="schedule-next-month" style="font-weight:800;font-size:12px;box-shadow:0 2px 8px rgba(0,0,0,0.3);">
+            Buka Roster ${esc(nextMonth.label)} (${nextMonthSchedCount} Hari) →
+          </button>
+        </div>`
+          : ""
+      }
 
       <!-- NOTIFIKASI PERMINTAAN TUKAR SHIFT DARI REKAN KERJA -->
       ${
@@ -2135,11 +2241,21 @@ ${esc(rawText)}
   }
 
   function renderMemberOwnScheduleList(month, todayDateStr, u, s, tz) {
+    const tomorrowDateStr = (function () {
+      const [y, m, day] = todayDateStr.split("-").map(Number);
+      const dt = new Date(y, m - 1, day + 1);
+      const dy = dt.getFullYear();
+      const dm = String(dt.getMonth() + 1).padStart(2, "0");
+      const dd = String(dt.getDate()).padStart(2, "0");
+      return `${dy}-${dm}-${dd}`;
+    })();
+
     return `
       <div style="display:flex;flex-direction:column;gap:10px;">
         ${month.days
           .map((d) => {
             const isToday = d.dateStr === todayDateStr;
+            const isTomorrow = d.dateStr === tomorrowDateStr;
             const sched = Core.getScheduleForDate(d.dateStr, u.id);
             const sh = sched?.shift_id
               ? s.shifts.find((x) => x.id === sched.shift_id)
@@ -2160,12 +2276,13 @@ ${esc(rawText)}
             );
 
             return `
-              <div class="schedule-roster-day-card ${isToday ? "is-today" : ""}">
+              <div class="schedule-roster-day-card ${isToday ? "is-today" : ""}" style="${isTomorrow ? "border:1.5px solid #d97706;background:#fffdfa;box-shadow:0 2px 8px rgba(217,119,6,0.12);" : ""}">
                 <div style="display:flex;justify-content:space-between;align-items:flex-start;flex-wrap:wrap;gap:8px;">
                   <div style="flex:1;min-width:240px;">
                     <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
                       <strong style="font-size:14px;color:var(--stone-900);">${esc(d.dayName)}, ${d.dayNum} ${esc(d.monthShort)} ${d.year}</strong>
                       ${isToday ? `<span class="badge badge-amber" style="font-size:10px;">HARI INI</span>` : ""}
+                      ${isTomorrow ? `<span class="badge badge-warning" style="font-size:10px;font-weight:800;background:#d97706;color:#fff;">🌟 BESOK (MULAI NORMAL)</span>` : ""}
                     </div>
 
                     <div style="font-size:11.5px;font-weight:700;color:var(--coffee-800);margin-top:2px;">
@@ -2274,6 +2391,15 @@ ${esc(rawText)}
         ${month.days
           .map((d) => {
             const isToday = d.dateStr === todayDateStr;
+            const tomorrowDateStr = (function () {
+              const [y, m, day] = todayDateStr.split("-").map(Number);
+              const dt = new Date(y, m - 1, day + 1);
+              const dy = dt.getFullYear();
+              const dm = String(dt.getMonth() + 1).padStart(2, "0");
+              const dd = String(dt.getDate()).padStart(2, "0");
+              return `${dy}-${dm}-${dd}`;
+            })();
+            const isTomorrow = d.dateStr === tomorrowDateStr;
             let dayScheds = s.workSchedules.filter((x) => x.schedule_date === d.dateStr);
 
             if (deptFilter !== "all") {
@@ -2330,11 +2456,12 @@ ${esc(rawText)}
             };
 
             return `
-              <div class="schedule-roster-day-card ${isToday ? "is-today" : ""}">
+              <div class="schedule-roster-day-card ${isToday ? "is-today" : ""}" style="${isTomorrow ? "border:1.5px solid #d97706;background:#fffdfa;box-shadow:0 2px 8px rgba(217,119,6,0.12);" : ""}">
                 <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;flex-wrap:wrap;gap:6px;">
                   <div style="display:flex;align-items:center;gap:6px;">
                     <strong style="font-size:14px;color:var(--stone-900);">${esc(d.dayName)}, ${d.dayNum} ${esc(d.monthShort)} ${d.year}</strong>
                     ${isToday ? `<span class="badge badge-amber" style="font-size:10px;">HARI INI</span>` : ""}
+                    ${isTomorrow ? `<span class="badge badge-warning" style="font-size:10px;font-weight:800;background:#d97706;color:#fff;">🌟 BESOK (MULAI NORMAL)</span>` : ""}
                   </div>
                   <div style="font-size:11.5px;color:var(--stone-600);">
                     ${
@@ -2683,7 +2810,22 @@ ${esc(rawText)}
     const s = Core.state;
     const tz = s.settings.operational_timezone || "Asia/Makassar";
     const parts = Core.getTimePartsInTimezone(Core.getServerNow(), tz);
-    const offset = uiState.scheduleMonthOffset || 0;
+
+    // Auto-detect bulan cerdas: jika belum disetel manual oleh user, dan hari ini akhir bulan (>=28) dengan jadwal bulan depan sudah siap
+    let offset = uiState.scheduleMonthOffset;
+    if (offset === null || offset === undefined) {
+      const nextMonthRange = getMonthCalendarRange(parts.dateString, 1);
+      const currMonthRange = getMonthCalendarRange(parts.dateString, 0);
+      const hasNextMonth = s.workSchedules.some(
+        (sc) => sc.schedule_date >= nextMonthRange.startDateStr && sc.schedule_date <= nextMonthRange.endDateStr
+      );
+      const hasCurrMonth = s.workSchedules.some(
+        (sc) => sc.schedule_date >= currMonthRange.startDateStr && sc.schedule_date <= currMonthRange.endDateStr
+      );
+      offset = (!hasCurrMonth && hasNextMonth) || (Number(parts.dayNum) >= 28 && hasNextMonth) ? 1 : 0;
+      uiState.scheduleMonthOffset = offset;
+    }
+
     const month = getMonthCalendarRange(parts.dateString, offset);
     const empFilter = uiState.scheduleEmployeeFilter || "all";
     const deptFilter = uiState.scheduleDeptFilter || "all";
@@ -2698,6 +2840,25 @@ ${esc(rawText)}
     const monthSchedules = s.workSchedules.filter(
       (sc) => sc.schedule_date >= monthStart && sc.schedule_date <= monthEnd
     );
+
+    // Cek apakah ada jadwal di bulan depan jika bulan yang sedang dilihat memiliki 0 jadwal
+    const nextMonth = getMonthCalendarRange(parts.dateString, offset + 1);
+    const nextMonthSchedCount = s.workSchedules.filter(
+      (sc) => sc.schedule_date >= nextMonth.startDateStr && sc.schedule_date <= nextMonth.endDateStr
+    ).length;
+
+    // Hitung jadwal besok (Tomorrow)
+    const tomorrowParts = (function () {
+      const [y, m, d] = parts.dateString.split("-").map(Number);
+      const dt = new Date(y, m - 1, d + 1);
+      const dy = dt.getFullYear();
+      const dm = String(dt.getMonth() + 1).padStart(2, "0");
+      const dd = String(dt.getDate()).padStart(2, "0");
+      return {
+        dateStr: `${dy}-${dm}-${dd}`,
+        label: `${INDO_DAYS[dt.getDay()]}, ${dd} ${INDO_MONTHS_SHORT[dt.getMonth()]} ${dy}`,
+      };
+    })();
 
     const filteredSchedules = monthSchedules.filter((sc) => {
       if (empFilter !== "all" && sc.employee_id !== empFilter) return false;
@@ -2723,7 +2884,7 @@ ${esc(rawText)}
     }).length;
 
     // Default tanggal untuk form jadwal
-    const defaultDate = uiState.prefilledScheduleDate || parts.dateString;
+    const defaultDate = uiState.prefilledScheduleDate || (offset === 1 ? nextMonth.startDateStr : parts.dateString);
 
     return `
       ${
@@ -2803,6 +2964,80 @@ ${esc(rawText)}
         <button class="tab-pill ${deptFilter === 'manager' ? 'active' : ''}" data-action="filter-schedule-dept" data-dept="manager" style="${deptFilter === 'manager' ? '' : 'color:#92400e;'}">
           👔 Tim Manajer (${managerMonthCount})
         </button>
+      </div>
+
+      ${
+        monthSchedules.length === 0 && nextMonthSchedCount > 0
+          ? `
+        <div class="card" style="margin-bottom:14px;background:linear-gradient(135deg, #1e3a8a, #2563eb);color:white;border:1.5px solid #60a5fa;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
+          <div style="display:flex;align-items:center;gap:10px;">
+            <span style="font-size:24px;">📌</span>
+            <div>
+              <div style="font-size:14px;font-weight:800;color:#fef08a;">
+                Ditemukan ${nextMonthSchedCount} Jadwal Kerja di Bulan Depan (${esc(nextMonth.label)})!
+              </div>
+              <div style="font-size:12px;color:#e0e7ff;margin-top:2px;">
+                Jadwal yang Anda buat telah aktif di periode bulan depan. Buka roster ${esc(nextMonth.label)} untuk melihat seluruh jadwal staf.
+              </div>
+            </div>
+          </div>
+          <button type="button" class="btn btn-warning btn-sm" data-action="schedule-next-month" style="font-weight:800;font-size:12px;box-shadow:0 2px 8px rgba(0,0,0,0.3);">
+            Buka Roster ${esc(nextMonth.label)} (${nextMonthSchedCount} Jadwal) →
+          </button>
+        </div>`
+          : ""
+      }
+
+      <!-- KARTU IKHTISAR JADWAL OPERASIONAL BESOK -->
+      <div class="card" style="margin-bottom:16px;border:1.5px solid #d97706;background:#fffdfa;">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;flex-wrap:wrap;gap:8px;border-bottom:1px solid #fde68a;padding-bottom:8px;">
+          <div>
+            <div style="font-size:11px;font-weight:800;text-transform:uppercase;color:#d97706;letter-spacing:0.04em;">OPERASIONAL NORMAL BESOK</div>
+            <h3 style="font-size:15.5px;font-weight:800;color:#92400e;margin:2px 0 0 0;">
+              🌟 Jadwal Kerja Besok (${tomorrowParts.label})
+            </h3>
+          </div>
+          <span class="badge badge-warning" style="font-size:11px;font-weight:700;">Mulai Besok Operasional Normal</span>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:8px;">
+          ${activeEmployees
+            .map((emp) => {
+              const sched = Core.getScheduleForDate(tomorrowParts.dateStr, emp.id);
+              const isOff = sched?.schedule_type === "off";
+              const sh = sched?.shift_id
+                ? s.shifts.find((x) => x.id === sched.shift_id)
+                : isOff
+                ? null
+                : s.shifts.find((x) => x.id === emp.shift_id) || s.shifts[0];
+              return `
+              <div style="display:flex;justify-content:space-between;align-items:center;padding:8px 12px;background:white;border-radius:10px;border:1px solid var(--stone-200);flex-wrap:wrap;gap:8px;">
+                <div style="display:flex;align-items:center;gap:8px;">
+                  ${renderAvatarHtml(emp)}
+                  <div>
+                    <div style="font-size:13px;font-weight:700;color:var(--stone-900);display:flex;align-items:center;gap:6px;">
+                      <span>${esc(emp.full_name)}</span>
+                      ${getDepartmentBadge(emp.department)}
+                    </div>
+                    <div style="font-size:11px;color:var(--stone-500);margin-top:2px;">
+                      ${
+                        isOff
+                          ? `<span class="badge badge-rose" style="font-size:10px;">🏖️ LIBUR (OFF)</span>`
+                          : sh
+                          ? `<span class="badge badge-amber" style="font-size:10px;">🌅 ${esc(sh.name)} (${String(sh.start_time).slice(0, 5)}–${String(sh.end_time).slice(0, 5)})</span>`
+                          : `<span class="badge badge-stone" style="font-size:10px;">📋 Shift Standar Profil</span>`
+                      }
+                      ${sched?.notes ? ` • <span style="font-style:italic;">"${esc(sched.notes)}"</span>` : ""}
+                    </div>
+                  </div>
+                </div>
+                <button type="button" class="btn btn-outline btn-xs" data-action="prefill-schedule-date-emp" data-date="${tomorrowParts.dateStr}" data-empid="${emp.id}" style="font-size:11px;padding:4px 10px;font-weight:700;">
+                  ✏️ ${sched ? "Ubah Jadwal" : "+ Atur Shift Besok"}
+                </button>
+              </div>
+            `;
+            })
+            .join("")}
+        </div>
       </div>
 
       <!-- FORM INPUT JADWAL HARIAN BARU -->
@@ -3092,10 +3327,23 @@ ${esc(rawText)}
     const myOutlet = s.outlets.find((o) => o.id === u.outlet_id) || s.outlets[0];
     const activeShifts = s.shifts.filter((sh) => sh.status === "active");
     const myShift =
-      (Core.getEffectiveCheckInShift ? Core.getEffectiveCheckInShift(s.shifts, myToday) : null) ||
+      (Core.getEffectiveCheckInShift ? Core.getEffectiveCheckInShift(s.shifts, myToday, parts.dateString, u.id) : null) ||
       s.shifts.find((sh) => sh.id === u.shift_id) ||
       activeShifts[0] ||
       s.shifts[0];
+
+    // Hitung jadwal besok (Tomorrow)
+    const tomorrowParts = (function () {
+      const [y, m, d] = parts.dateString.split("-").map(Number);
+      const dt = new Date(y, m - 1, d + 1);
+      const dy = dt.getFullYear();
+      const dm = String(dt.getMonth() + 1).padStart(2, "0");
+      const dd = String(dt.getDate()).padStart(2, "0");
+      return {
+        dateStr: `${dy}-${dm}-${dd}`,
+        label: `${INDO_DAYS[dt.getDay()]}, ${dd} ${INDO_MONTHS_SHORT[dt.getMonth()]} ${dy}`,
+      };
+    })();
 
     const pendingUsers = s.profiles.filter(
       (p) => p.status === "pending_approval" || (!p.first_login_approved && p.status !== "rejected")
@@ -3271,6 +3519,63 @@ ${esc(rawText)}
             <div class="kpi-icon-orb">⏱️</div>
           </div>
           <div style="font-size:11.5px;color:var(--rose-700);">Mengacu waktu resmi server WITA</div>
+        </div>
+      </div>
+
+      <!-- KARTU JADWAL ROSTER TIM BESOK (OPERASIONAL NORMAL) -->
+      <div class="card" style="margin-bottom:18px;border:1.5px solid #d97706;background:#fffdfa;">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px;padding-bottom:8px;border-bottom:1px solid #fde68a;">
+          <div style="display:flex;align-items:center;gap:8px;">
+            <span style="font-size:20px;">🗓️</span>
+            <div>
+              <h3 style="font-size:15px;font-weight:800;color:#92400e;margin:0;">
+                Roster Jadwal Operasional Besok (${esc(tomorrowParts.label)})
+              </h3>
+              <div style="font-size:11.5px;color:#b45309;">
+                Mulai besok sistem absensi dijalankan normal kembali.
+              </div>
+            </div>
+          </div>
+          <button type="button" class="btn btn-amber btn-sm" data-action="nav" data-target="schedules" style="font-weight:800;font-size:12px;">
+            Kelola Roster Lengkap →
+          </button>
+        </div>
+        <div class="grid-3" style="gap:8px;">
+          ${activeEmployees
+            .map((emp) => {
+              const sc = Core.getScheduleForDate(tomorrowParts.dateStr, emp.id);
+              const isOff = sc?.schedule_type === "off";
+              const sh = sc?.shift_id
+                ? s.shifts.find((x) => x.id === sc.shift_id)
+                : isOff
+                ? null
+                : s.shifts.find((x) => x.id === emp.shift_id) || s.shifts[0];
+              return `
+              <div style="padding:8px 10px;background:white;border-radius:10px;border:1px solid var(--stone-200);display:flex;align-items:center;justify-content:space-between;gap:6px;">
+                <div style="display:flex;align-items:center;gap:6px;min-width:0;">
+                  ${renderAvatarHtml(emp)}
+                  <div style="min-width:0;">
+                    <div style="font-size:12px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
+                      ${esc(emp.full_name)}
+                    </div>
+                    <div style="font-size:10.5px;">
+                      ${
+                        isOff
+                          ? `<span class="badge badge-rose" style="padding:1px 5px;font-size:9.5px;">🏖️ LIBUR</span>`
+                          : sh
+                          ? `<span class="badge badge-amber" style="padding:1px 5px;font-size:9.5px;">${esc(sh.name)}</span>`
+                          : `<span class="badge badge-stone" style="padding:1px 5px;font-size:9.5px;">Standar</span>`
+                      }
+                    </div>
+                  </div>
+                </div>
+                <button type="button" class="btn btn-outline btn-xs" data-action="prefill-schedule-date-emp" data-date="${tomorrowParts.dateStr}" data-empid="${emp.id}" style="padding:2px 6px;font-size:10px;" title="Atur jadwal staf ini">
+                  ✏️
+                </button>
+              </div>
+            `;
+            })
+            .join("")}
         </div>
       </div>
 

@@ -958,7 +958,7 @@ window.SUKA_LATTE_CONFIG = {
     return selected;
   }
 
-  function getEffectiveCheckInShift(shifts, myToday) {
+  function getEffectiveCheckInShift(shifts, myToday, todayDateStr, employeeId) {
     const all = shifts || state.shifts || [];
     const active = all.filter((sh) => sh.status === "active");
 
@@ -973,7 +973,18 @@ window.SUKA_LATTE_CONFIG = {
       if (manual) return manual;
     }
 
-    // 3. Default otomatis berdasarkan jam WITA real-time (pergantian otomatis 30 menit sebelum shift mulai)
+    // 3. PRIORITAS RESMI: Roster Jadwal Kerja yang ditetapkan Admin untuk karyawan pada hari ini!
+    const targetDate = todayDateStr || myToday?.work_date;
+    const empId = employeeId || state.currentUser?.id;
+    if (targetDate && empId) {
+      const mySched = getScheduleForDate(targetDate, empId);
+      if (mySched && mySched.schedule_type !== "off" && mySched.shift_id) {
+        const schedShift = all.find((sh) => sh.id === mySched.shift_id);
+        if (schedShift) return schedShift;
+      }
+    }
+
+    // 4. Default otomatis berdasarkan jam WITA real-time (pergantian otomatis 30 menit sebelum shift mulai)
     const autoShift = getAutoRecommendedShift(active);
     if (autoShift) return autoShift;
 
@@ -1358,6 +1369,10 @@ window.SUKA_LATTE_CONFIG = {
 
     const saved = res.data?.schedule;
     if (saved) {
+      saved.employee = state.profiles.find((p) => p.id === saved.employee_id) || saved.employee;
+      saved.shift = saved.shift_id ? state.shifts.find((sh) => sh.id === saved.shift_id) : null;
+      saved.outlet = saved.outlet_id ? state.outlets.find((o) => o.id === saved.outlet_id) : state.outlets[0];
+
       const idx = state.workSchedules.findIndex(
         (s) => s.employee_id === saved.employee_id && s.schedule_date === saved.schedule_date
       );
