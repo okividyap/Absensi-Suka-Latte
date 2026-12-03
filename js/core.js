@@ -273,6 +273,112 @@
   };
 
   let uiNotifyCallback = null;
+  let _authStateSubscription = null;
+  let _googleLoginInFlight = false;
+  const _inMemoryAuthLocks = new Map();
+
+  function createSafeAuthStorage() {
+    const mem = new Map();
+    return {
+      getItem(k) {
+        try {
+          const v = window.localStorage.getItem(k);
+          if (v !== null) return v;
+        } catch {}
+        return mem.has(k) ? mem.get(k) : null;
+      },
+      setItem(k, v) {
+        mem.set(k, String(v));
+        try {
+          window.localStorage.setItem(k, String(v));
+        } catch {}
+      },
+      removeItem(k) {
+        mem.delete(k);
+        try {
+          window.localStorage.removeItem(k);
+        } catch {}
+      },
+    };
+  }
+
+  async function safeAuthLock(name, acquireTimeout, fn) {
+    const prev = _inMemoryAuthLocks.get(name) || Promise.resolve();
+    let release;
+    const current = new Promise((res) => {
+      release = res;
+    });
+    const chained = prev.then(() => current);
+    _inMemoryAuthLocks.set(name, chained);
+    try {
+      await prev;
+      return await fn();
+    } finally {
+      release();
+      if (_inMemoryAuthLocks.get(name) === chained) {
+        _inMemoryAuthLocks.delete(name);
+      }
+    }
+  }
+
+  function isAuthSessionError(err) {
+    if (!err) return false;
+    const status = Number(err.status || err.code || 0);
+    const msg = String(err.message || err.error_description || err.details || err).toLowerCase();
+    return (
+      status === 401 ||
+      msg.includes("jwt") ||
+      msg.includes("unauthenticated") ||
+      msg.includes("invalid refresh token") ||
+      msg.includes("refresh token not found") ||
+      msg.includes("auth session missing") ||
+      msg.includes("session_not_found") ||
+      msg.includes("bad_jwt") ||
+      msg.includes("invalid_grant") ||
+      msg.includes("token is expired")
+    );
+  }
+
+  function purgeLocalSupabaseAuthKeys() {
+    try {
+      const keysToRemove = [];
+      for (let i = 0; i < window.localStorage.length; i++) {
+        const k = window.localStorage.key(i);
+        if (k && (k.startsWith("sb-") || k.includes("supabase.auth"))) {
+          keysToRemove.push(k);
+        }
+      }
+      keysToRemove.forEach((k) => window.localStorage.removeItem(k));
+    } catch {}
+    try {
+      const sKeys = [];
+      for (let i = 0; i < window.sessionStorage.length; i++) {
+        const k = window.sessionStorage.key(i);
+        if (k && (k.startsWith("sb-") || k.includes("supabase.auth"))) {
+          sKeys.push(k);
+        }
+      }
+      sKeys.forEach((k) => window.sessionStorage.removeItem(k));
+    } catch {}
+  }
+
+  async function clearBrokenLocalSession(noticeMessage) {
+    try {
+      if (state.supabase) {
+        await state.supabase.auth.signOut({ scope: "local" });
+      }
+    } catch {}
+    purgeLocalSupabaseAuthKeys();
+    state.session = null;
+    state.currentUser = null;
+    state.googleIdentity = null;
+    state.profiles = [];
+    state.attendance = [];
+    state.auditLogs = [];
+    if (noticeMessage) {
+      state.initError = noticeMessage;
+    }
+  }
 
   function loadStoredCredentials() {
     const fileCfg = window.SUKA_LATTE_CONFIG || {};
@@ -300,11 +406,19 @@
     );
 
     if (state.isConfigured && window.supabase && window.supabase.createClient) {
+      if (_authStateSubscription && typeof _authStateSubscription.unsubscribe === "function") {
+        try {
+          _authStateSubscription.unsubscribe();
+        } catch {}
+        _authStateSubscription = null;
+      }
       state.supabase = window.supabase.createClient(url, key, {
         auth: {
           persistSession: true,
           autoRefreshToken: true,
           detectSessionInUrl: true,
+          storage: createSafeAuthStorage(),
+          lock: safeAuthLock,
         },
       });
     } else {
@@ -456,6 +570,75 @@ window.SUKA_LATTE_CONFIG = {
   // ==========================================================================
   // 4. SINKRONISASI SESI GOOGLE OAUTH & PEMUATAN DATA SESUAI HAK AKSES (RLS)
   // ==========================================================================
+  function extractOAuthUrlInfo() {
+    try {
+      const searchParams = new URLSearchParams(window.location.search || "");
+      const rawHash = (window.location.hash || "").replace(/^#/, "");
+      const hashParams = new URLSearchParams(rawHash);
+
+      const oauthError =
+        searchParams.get("error_description") ||
+        hashParams.get("error_description") ||
+        searchParams.get("error") ||
+        hashParams.get("error");
+      const code = searchParams.get("code");
+      const accessToken = hashParams.get("access_token");
+      const refreshToken = hashParams.get("refresh_token");
+      return { oauthError, code, accessToken, refreshToken };
+    } catch {
+      return { oauthError: null, code: null, accessToken: null, refreshToken: null };
+    }
+  }
+
+  function cleanAuthParamsFromUrl() {
+    try {
+      const hasAuthHash =
+        window.location.hash &&
+        (window.location.hash.includes("access_token=") ||
+          window.location.hash.includes("refresh_token=") ||
+          window.location.hash.includes("error="));
+      const hasAuthQuery =
+        window.location.search &&
+        (window.location.search.includes("code=") ||
+          window.location.search.includes("error=") ||
+          window.location.search.includes("error_description="));
+      if (hasAuthHash || hasAuthQuery) {
+        const cleanUrl = window.location.origin + (window.location.pathname || "/");
+        window.history.replaceState({}, document.title, cleanUrl);
+      }
+    } catch {}
+  }
+
+  async function syncSessionWithSelfHeal() {
+    if (!state.supabase || !state.session || !state.session.user) {
+      state.currentUser = null;
+      state.googleIdentity = null;
+      return;
+    }
+    try {
+      await syncAuthenticatedGoogleUser();
+      state.initError = null;
+    } catch (err) {
+      if (isAuthSessionError(err)) {
+        // Coba segarkan token satu kali sebelum membersihkan sesi lama
+        try {
+          const { data: refData, error: refErr } = await state.supabase.auth.refreshSession();
+          if (!refErr && refData?.session?.user) {
+            state.session = refData.session;
+            await syncAuthenticatedGoogleUser();
+            state.initError = null;
+            return;
+          }
+        } catch {}
+        await clearBrokenLocalSession(
+          "Sesi login sebelumnya telah berakhir atau dibersihkan oleh browser. Silakan klik 'Masuk dengan Akun Google' untuk masuk kembali."
+        );
+        return;
+      }
+      throw err;
+    }
+  }
+
   async function initializeApp(onUpdate) {
     uiNotifyCallback = onUpdate;
     loadStoredCredentials();
@@ -471,8 +654,77 @@ window.SUKA_LATTE_CONFIG = {
     state.schemaMissing = false;
     onUpdate();
 
+    // 0. Tangkap error atau token OAuth dari URL sebelum melakukan pemanggilan jaringan
+    const urlAuth = extractOAuthUrlInfo();
+    if (urlAuth.oauthError) {
+      cleanAuthParamsFromUrl();
+      state.initError =
+        "Login Google dibatalkan atau gagal (" +
+        urlAuth.oauthError +
+        "). Silakan klik tombol 'Masuk dengan Akun Google' untuk mencoba lagi.";
+    }
+
+    // 1. Daftarkan pendengar perubahan autentikasi TERLEBIH DAHULU agar tidak pernah terlewat
+    const { data: authListenerData } = state.supabase.auth.onAuthStateChange(
+      async (event, newSession) => {
+        if (event === "TOKEN_REFRESHED") {
+          state.session = newSession;
+          return;
+        }
+        if (event === "SIGNED_IN") {
+          const sameUserReady =
+            Boolean(state.session?.user?.id) &&
+            state.session.user.id === newSession?.user?.id &&
+            Boolean(state.currentUser);
+          state.session = newSession;
+          cleanAuthParamsFromUrl();
+          if (sameUserReady || state.loading) return;
+          await refreshAllData();
+        } else if (event === "SIGNED_OUT") {
+          state.session = null;
+          state.currentUser = null;
+          state.googleIdentity = null;
+          state.profiles = [];
+          state.attendance = [];
+          state.auditLogs = [];
+          onUpdate();
+        }
+      }
+    );
+    _authStateSubscription = authListenerData?.subscription || null;
+
     try {
-      // 1. Ambil state publik sistem (bootstrap_completed, branding, waktu server resmi)
+      // 2. Jika kembali dari OAuth Google dengan ?code= (PKCE) atau #access_token= (Implicit), selesaikan sesi lebih dulu
+      if (urlAuth.code && typeof state.supabase.auth.exchangeCodeForSession === "function") {
+        try {
+          const { data: exData, error: exErr } = await state.supabase.auth.exchangeCodeForSession(
+            urlAuth.code
+          );
+          if (!exErr && exData?.session) {
+            state.session = exData.session;
+          } else if (exErr) {
+            console.warn("exchangeCodeForSession notice:", exErr);
+          }
+        } catch (exCatch) {
+          console.warn("exchangeCodeForSession catch:", exCatch);
+        }
+        cleanAuthParamsFromUrl();
+      } else if (urlAuth.accessToken && urlAuth.refreshToken) {
+        try {
+          const { data: setSessData } = await state.supabase.auth.setSession({
+            access_token: urlAuth.accessToken,
+            refresh_token: urlAuth.refreshToken,
+          });
+          if (setSessData?.session) {
+            state.session = setSessData.session;
+          }
+        } catch (hashCatch) {
+          console.warn("setSession from hash notice:", hashCatch);
+        }
+        cleanAuthParamsFromUrl();
+      }
+
+      // 3. Ambil state publik sistem (bootstrap_completed, branding, waktu server resmi)
       const { data: pubData, error: pubErr } = await state.supabase.rpc(
         "get_public_system_state"
       );
@@ -503,45 +755,33 @@ window.SUKA_LATTE_CONFIG = {
         }
       }
 
-      // 2. Periksa sesi autentikasi Google saat ini
-      const {
-        data: { session },
-      } = await state.supabase.auth.getSession();
+      // 4. Periksa sesi autentikasi Google saat ini (aman dari token kadaluarsa/rusak pasca hapus history)
+      let session = state.session;
+      if (!session) {
+        const { data: sessData, error: sessErr } = await state.supabase.auth.getSession();
+        if (sessErr && isAuthSessionError(sessErr)) {
+          await clearBrokenLocalSession();
+          session = null;
+        } else {
+          session = sessData?.session || null;
+        }
+      }
       state.session = session;
 
       if (session && session.user) {
-        await syncAuthenticatedGoogleUser();
+        await syncSessionWithSelfHeal();
       } else {
         state.currentUser = null;
         state.googleIdentity = null;
       }
-
-      // 3. Dengarkan perubahan status login OAuth Google
-      state.supabase.auth.onAuthStateChange(async (event, newSession) => {
-        if (event === "TOKEN_REFRESHED") {
-          state.session = newSession;
-          return;
-        }
-        if (event === "SIGNED_IN") {
-          const sameUserReady =
-            Boolean(state.session?.user?.id) &&
-            state.session.user.id === newSession?.user?.id &&
-            Boolean(state.currentUser);
-          state.session = newSession;
-          if (sameUserReady) return;
-          await refreshAllData();
-        } else if (event === "SIGNED_OUT") {
-          state.session = null;
-          state.currentUser = null;
-          state.googleIdentity = null;
-          state.profiles = [];
-          state.attendance = [];
-          state.auditLogs = [];
-          onUpdate();
-        }
-      });
     } catch (err) {
-      state.initError = err.message || "Gagal menghubungi server Supabase.";
+      if (isAuthSessionError(err)) {
+        await clearBrokenLocalSession(
+          "Sesi login sebelumnya telah berakhir. Silakan masuk kembali dengan Akun Google."
+        );
+      } else {
+        state.initError = err.message || "Gagal menghubungi server Supabase.";
+      }
     } finally {
       state.loading = false;
       onUpdate();
@@ -801,10 +1041,16 @@ window.SUKA_LATTE_CONFIG = {
         try {
           await state.supabase.rpc("auto_close_expired_attendances");
         } catch {}
-        await syncAuthenticatedGoogleUser();
+        await syncSessionWithSelfHeal();
       }
     } catch (err) {
-      state.initError = err.message;
+      if (isAuthSessionError(err)) {
+        await clearBrokenLocalSession(
+          "Sesi login Anda telah berakhir. Silakan klik 'Masuk dengan Akun Google' untuk login kembali."
+        );
+      } else {
+        state.initError = err.message;
+      }
     }
     if (uiNotifyCallback) uiNotifyCallback();
   }
@@ -907,25 +1153,74 @@ window.SUKA_LATTE_CONFIG = {
         "Autentikasi Google OAuth memerlukan alamat http://localhost atau https:// (bukan file://). Klik 2x file 'Jalankan-Server-Lokal.command' di folder ini atau deploy ke Vercel."
       );
     }
-    const normalizedPath = window.location.pathname.replace(/\/index\.html$/i, "/") || "/";
-    const redirectUrl = window.location.origin + normalizedPath;
-    const { error } = await state.supabase.auth.signInWithOAuth({
-      provider: "google",
-      options: {
-        redirectTo: redirectUrl,
-        queryParams: {
-          prompt: "select_account",
+    if (_googleLoginInFlight) return;
+    _googleLoginInFlight = true;
+    const resetTimer = setTimeout(() => {
+      _googleLoginInFlight = false;
+    }, 8000);
+
+    try {
+      // Bersihkan sisa token lokal yang rusak/kadaluarsa pasca hapus history agar tidak bentrok dengan OAuth baru
+      if (!state.session || state.initError) {
+        purgeLocalSupabaseAuthKeys();
+      }
+      const normalizedPath = window.location.pathname.replace(/\/index\.html$/i, "/") || "/";
+      const redirectUrl = window.location.origin + normalizedPath;
+      const { data, error } = await state.supabase.auth.signInWithOAuth({
+        provider: "google",
+        options: {
+          redirectTo: redirectUrl,
+          skipBrowserRedirect: true,
+          queryParams: {
+            prompt: "select_account",
+          },
         },
-      },
-    });
-    if (error) throw error;
+      });
+      if (error) throw error;
+      if (data && data.url) {
+        window.location.assign(data.url);
+      } else {
+        throw new Error("URL autentikasi Google tidak diterima dari server. Silakan coba lagi.");
+      }
+    } catch (err) {
+      clearTimeout(resetTimer);
+      _googleLoginInFlight = false;
+      throw err;
+    }
+  }
+
+  async function resetBrowserAuthAndReload() {
+    try {
+      await clearBrokenLocalSession();
+    } catch {}
+    try {
+      if ("serviceWorker" in navigator) {
+        const regs = await navigator.serviceWorker.getRegistrations();
+        await Promise.all(regs.map((r) => r.unregister()));
+      }
+    } catch {}
+    try {
+      if ("caches" in window) {
+        const keys = await window.caches.keys();
+        await Promise.all(keys.map((k) => window.caches.delete(k)));
+      }
+    } catch {}
+    const cleanUrl = window.location.origin + (window.location.pathname.replace(/\/index\.html$/i, "/") || "/");
+    window.location.replace(cleanUrl + "?reset=" + Date.now());
   }
 
   async function signOut() {
     if (state.supabase) {
       await logSecurityEvent("AUTH_LOGOUT", "profiles", state.currentUser?.id, "Pengguna logout dari sesi aktif.");
-      await state.supabase.auth.signOut();
+      try {
+        await state.supabase.auth.signOut();
+      } catch {
+        try {
+          await state.supabase.auth.signOut({ scope: "local" });
+        } catch {}
+      }
     }
+    purgeLocalSupabaseAuthKeys();
     state.session = null;
     state.currentUser = null;
     state.googleIdentity = null;
@@ -2187,6 +2482,7 @@ window.SUKA_LATTE_CONFIG = {
     getSignedPhotoUrl,
     fetchMissingProfile,
     signInWithGoogle,
+    resetBrowserAuthAndReload,
     signOut,
     getAutoRecommendedShift,
     getEffectiveCheckInShift,

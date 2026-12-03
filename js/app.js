@@ -5923,7 +5923,31 @@
       }
 
       if (action === "google-login") {
-        await Core.signInWithGoogle();
+        const origHtml = btn ? btn.innerHTML : "";
+        if (btn) {
+          btn.disabled = true;
+          btn.style.opacity = "0.75";
+          btn.innerHTML = `<span>⏳ Menghubungkan ke Akun Google...</span>`;
+        }
+        try {
+          await Core.signInWithGoogle();
+        } catch (loginErr) {
+          if (btn) {
+            btn.disabled = false;
+            btn.style.opacity = "1";
+            btn.innerHTML = origHtml;
+          }
+          showBanner(false, "Gagal memulai login Google: " + (loginErr?.message || loginErr));
+        }
+        return;
+      }
+
+      if (action === "reset-browser-auth") {
+        if (btn) {
+          btn.disabled = true;
+          btn.textContent = "⏳ Membersihkan sesi & cache...";
+        }
+        await Core.resetBrowserAuthAndReload();
         return;
       }
 
@@ -7691,7 +7715,14 @@
     }
 
     // Auto-refresh data radar & status anggota bertugas untuk Admin setiap 12 detik
-    if (Core.isApprovedUser() && Core.isManager() && uiState.activeNav === "dashboard" && !uiState.modal) {
+    if (
+      Core.state.session &&
+      !Core.state.initError &&
+      Core.isApprovedUser() &&
+      Core.isManager() &&
+      uiState.activeNav === "dashboard" &&
+      !uiState.modal
+    ) {
       const nowMs = Date.now();
       if (nowMs - lastAdminLiveRefreshAt >= 12000) {
         lastAdminLiveRefreshAt = nowMs;

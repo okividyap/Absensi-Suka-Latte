@@ -275,6 +275,14 @@
                    </button>
                    <div style="margin-top:18px;padding:12px 14px;border-radius:12px;background:var(--coffee-50);border:1px solid var(--border-soft);font-size:11.5px;color:var(--stone-600);line-height:1.5;">
                      💡 <strong>Baru pertama kali masuk?</strong> Login Google terlebih dahulu lalu hubungi Admin atau Super Admin agar akun Anda langsung disetujui.
+                   </div>
+                   <div style="margin-top:14px;padding-top:12px;border-top:1px dashed var(--border-soft);display:flex;flex-direction:column;gap:8px;align-items:center;text-align:center;">
+                     <div style="font-size:11px;color:var(--stone-500);line-height:1.45;">
+                       Habis hapus history browser atau tidak bisa masuk ke Google?
+                     </div>
+                     <button type="button" class="btn btn-outline btn-xs" data-action="reset-browser-auth" style="font-size:11.5px;padding:6px 12px;font-weight:700;color:var(--coffee-800);border-color:var(--coffee-300);">
+                       🔄 Reset Sesi &amp; Bersihkan Cache Browser
+                     </button>
                    </div>`
             }
 
