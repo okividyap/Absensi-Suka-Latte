@@ -5924,14 +5924,28 @@
 
       if (action === "google-login") {
         const origHtml = btn ? btn.innerHTML : "";
+        let btnRecoverTimer = null;
         if (btn) {
           btn.disabled = true;
           btn.style.opacity = "0.75";
           btn.innerHTML = `<span>⏳ Menghubungkan ke Akun Google...</span>`;
+          btnRecoverTimer = setTimeout(() => {
+            if (document.body.contains(btn)) {
+              btn.disabled = false;
+              btn.style.opacity = "1";
+              btn.innerHTML = origHtml;
+              showBanner(
+                false,
+                "Halaman accounts.google.com terlalu lama dimuat di Safari. Gunakan menu 'Alternatif: Masuk via Link Email Gmail' tepat di bawah tombol Google!",
+                10000
+              );
+            }
+          }, 8500);
         }
         try {
           await Core.signInWithGoogle();
         } catch (loginErr) {
+          if (btnRecoverTimer) clearTimeout(btnRecoverTimer);
           if (btn) {
             btn.disabled = false;
             btn.style.opacity = "1";
@@ -5939,6 +5953,12 @@
           }
           showBanner(false, "Gagal memulai login Google: " + (loginErr?.message || loginErr));
         }
+        return;
+      }
+
+      if (action === "reset-email-login-form") {
+        uiState.emailLoginSentTo = null;
+        render();
         return;
       }
 
@@ -7425,6 +7445,57 @@
       if (form.id === "form-member-leave") return await handleMemberLeave(form.querySelector('[data-action="submit-member-leave"]') || form.querySelector('button[type="submit"]'));
       if (form.id === "form-complete-bootstrap") return await handleCompleteBootstrap();
       if (form.id === "form-cloud-connect") return await handleCloudConnect(form.querySelector('button[type="submit"]'));
+      if (form.id === "form-email-magic-login") {
+        const submitBtn = form.querySelector('button[type="submit"]');
+        const emailInput = form.querySelector('input[name="email"]');
+        const emailVal = emailInput ? emailInput.value.trim() : "";
+        const origText = submitBtn ? submitBtn.innerHTML : "";
+        if (submitBtn) {
+          submitBtn.disabled = true;
+          submitBtn.innerHTML = "⏳ Mengirim...";
+        }
+        try {
+          const res = await Core.sendEmailMagicLink(emailVal);
+          uiState.emailLoginSentTo = res.email;
+          render();
+          showBanner(
+            true,
+            `Link masuk berhasil dikirim ke ${res.email}! Buka Gmail Anda lalu klik link "Log In" di email tersebut.`,
+            10000
+          );
+        } catch (err) {
+          if (submitBtn) {
+            submitBtn.disabled = false;
+            submitBtn.innerHTML = origText || "📩 Kirim Link Masuk";
+          }
+          showBanner(false, err.message || "Gagal mengirim link login ke email.");
+        }
+        return;
+      }
+      if (form.id === "form-verify-email-otp") {
+        const submitBtn = form.querySelector('button[type="submit"]');
+        const fd = new FormData(form);
+        const emailVal = String(fd.get("email") || "").trim();
+        const tokenVal = String(fd.get("token") || "").trim();
+        const origText = submitBtn ? submitBtn.innerHTML : "";
+        if (submitBtn) {
+          submitBtn.disabled = true;
+          submitBtn.innerHTML = "⏳ Cek...";
+        }
+        try {
+          await Core.verifyEmailOtpCode(emailVal, tokenVal);
+          uiState.emailLoginSentTo = null;
+          render();
+          showBanner(true, "✓ Login berhasil! Selamat datang kembali.");
+        } catch (err) {
+          if (submitBtn) {
+            submitBtn.disabled = false;
+            submitBtn.innerHTML = origText || "Verifikasi";
+          }
+          showBanner(false, err.message || "Kode verifikasi tidak valid.");
+        }
+        return;
+      }
     } catch (err) {
       showBanner(false, err.message || "Gagal memproses formulir.");
     }

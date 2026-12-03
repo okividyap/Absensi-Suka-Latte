@@ -1189,6 +1189,76 @@ window.SUKA_LATTE_CONFIG = {
     }
   }
 
+  async function sendEmailMagicLink(email) {
+    if (!state.supabase) {
+      throw new Error("Hubungkan konfigurasi Supabase terlebih dahulu.");
+    }
+    const cleanEmail = String(email || "").trim().toLowerCase();
+    if (!cleanEmail || !cleanEmail.includes("@") || !cleanEmail.includes(".")) {
+      throw new Error("Masukkan alamat email Gmail yang valid.");
+    }
+    purgeLocalSupabaseAuthKeys();
+    const normalizedPath = window.location.pathname.replace(/\/index\.html$/i, "/") || "/";
+    const redirectUrl = window.location.origin + normalizedPath;
+    const { error } = await state.supabase.auth.signInWithOtp({
+      email: cleanEmail,
+      options: {
+        shouldCreateUser: false,
+        emailRedirectTo: redirectUrl,
+      },
+    });
+    if (error) {
+      const msg = String(error.message || "").toLowerCase();
+      if (msg.includes("signups not allowed") || msg.includes("user not found")) {
+        throw new Error(
+          "Email tersebut belum terdaftar di sistem. Gunakan akun Gmail yang sebelumnya sudah pernah login di Suka Latte."
+        );
+      }
+      if (msg.includes("rate limit") || msg.includes("seconds")) {
+        throw new Error(
+          "Terlalu cepat meminta link baru. Silakan tunggu 60 detik atau periksa kotak masuk / folder Spam Gmail Anda."
+        );
+      }
+      throw error;
+    }
+    return { ok: true, email: cleanEmail };
+  }
+
+  async function verifyEmailOtpCode(email, token) {
+    if (!state.supabase) {
+      throw new Error("Hubungkan konfigurasi Supabase terlebih dahulu.");
+    }
+    const cleanEmail = String(email || "").trim().toLowerCase();
+    const cleanToken = String(token || "").replace(/\s+/g, "").trim();
+    if (!cleanEmail) throw new Error("Email tidak ditemukan.");
+    if (!cleanToken || cleanToken.length < 6) {
+      throw new Error("Masukkan kode verifikasi 6 digit dari email Gmail Anda.");
+    }
+
+    let res = await state.supabase.auth.verifyOtp({
+      email: cleanEmail,
+      token: cleanToken,
+      type: "email",
+    });
+    if (res.error) {
+      const retry = await state.supabase.auth.verifyOtp({
+        email: cleanEmail,
+        token: cleanToken,
+        type: "magiclink",
+      });
+      if (!retry.error) res = retry;
+    }
+    if (res.error) {
+      throw new Error("Kode verifikasi tidak valid atau sudah kadaluarsa. Silakan klik link langsung di email atau kirim ulang.");
+    }
+    state.session = res.data?.session || null;
+    if (state.session && state.session.user) {
+      await syncSessionWithSelfHeal();
+    }
+    if (uiNotifyCallback) uiNotifyCallback();
+    return { ok: true };
+  }
+
   async function resetBrowserAuthAndReload() {
     try {
       await clearBrokenLocalSession();
@@ -2482,6 +2552,8 @@ window.SUKA_LATTE_CONFIG = {
     getSignedPhotoUrl,
     fetchMissingProfile,
     signInWithGoogle,
+    sendEmailMagicLink,
+    verifyEmailOtpCode,
     resetBrowserAuthAndReload,
     signOut,
     getAutoRecommendedShift,

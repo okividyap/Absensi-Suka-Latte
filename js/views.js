@@ -273,7 +273,42 @@
                      ${GOOGLE_G_ICON_SVG}
                      <span>Masuk dengan Akun Google</span>
                    </button>
-                   <div style="margin-top:18px;padding:12px 14px;border-radius:12px;background:var(--coffee-50);border:1px solid var(--border-soft);font-size:11.5px;color:var(--stone-600);line-height:1.5;">
+
+                   <!-- LOGIN ALTERNATIF VIA LINK EMAIL GMAIL (SOLUSI JIKA SAFARI MACET DI ACCOUNTS.GOOGLE.COM) -->
+                   <div style="margin-top:16px;padding:14px;border-radius:14px;background:#faf7f2;border:1px solid var(--coffee-200);">
+                     <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;">
+                       <div style="font-size:12px;font-weight:800;color:var(--coffee-900);">
+                         📧 Alternatif: Masuk via Link Email Gmail
+                       </div>
+                       <span class="badge" style="background:var(--amber-100);color:var(--amber-800);font-size:10px;padding:2px 7px;">Tanpa Halaman Google</span>
+                     </div>
+                     <p style="font-size:11px;color:var(--stone-600);margin:0 0 10px 0;line-height:1.45;">
+                       Jika Safari macet saat membuka <code>accounts.google.com</code>, masukkan email Gmail akun Anda yang sudah terdaftar untuk menerima link masuk 1-klik.
+                     </p>
+                     ${
+                       uiState.emailLoginSentTo
+                         ? `<div style="padding:10px 12px;border-radius:10px;background:var(--emerald-50);border:1px solid #a7f3d0;color:var(--emerald-900);font-size:11.5px;line-height:1.5;margin-bottom:10px;">
+                              <strong>✅ Link masuk terkirim ke ${esc(uiState.emailLoginSentTo)}!</strong><br/>
+                              Buka Gmail Anda (di HP atau laptop), cek kotak masuk / folder Spam, lalu <strong>klik link "Log In"</strong> (atau salin link-nya lalu buka di Safari).
+                            </div>
+                            <form id="form-verify-email-otp" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px;">
+                              <input type="hidden" name="email" value="${esc(uiState.emailLoginSentTo)}" />
+                              <input type="text" inputmode="numeric" name="token" class="form-input mono" placeholder="Atau masukkan kode 6 digit (jika ada)" style="flex:1;min-width:150px;font-size:12px;padding:7px 10px;" />
+                              <button type="submit" class="btn btn-primary btn-sm" style="font-size:11.5px;padding:7px 12px;font-weight:700;">Verifikasi</button>
+                            </form>
+                            <button type="button" class="btn btn-outline btn-xs" data-action="reset-email-login-form" style="font-size:11px;padding:4px 10px;">
+                              ← Ganti Email / Kirim Ulang
+                            </button>`
+                         : `<form id="form-email-magic-login" style="display:flex;gap:8px;flex-wrap:wrap;">
+                              <input type="email" name="email" class="form-input" placeholder="Email Gmail terdaftar (misal: okividyap@gmail.com)" required style="flex:1;min-width:180px;font-size:12.5px;padding:8px 11px;background:#fff;" />
+                              <button type="submit" class="btn btn-primary btn-sm" style="font-size:12px;padding:8px 14px;font-weight:700;white-space:nowrap;">
+                                📩 Kirim Link Masuk
+                              </button>
+                            </form>`
+                     }
+                   </div>
+
+                   <div style="margin-top:14px;padding:12px 14px;border-radius:12px;background:var(--coffee-50);border:1px solid var(--border-soft);font-size:11.5px;color:var(--stone-600);line-height:1.5;">
                      💡 <strong>Baru pertama kali masuk?</strong> Login Google terlebih dahulu lalu hubungi Admin atau Super Admin agar akun Anda langsung disetujui.
                    </div>
                    <div style="margin-top:14px;padding-top:12px;border-top:1px dashed var(--border-soft);display:flex;flex-direction:column;gap:8px;align-items:center;text-align:center;">

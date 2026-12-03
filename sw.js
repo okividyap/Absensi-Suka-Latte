@@ -1,13 +1,13 @@
 /**
  * ============================================================================
  * SUKA LATTE ATTENDANCE SYSTEM - SERVICE WORKER
- * File: sw.js (v20261203a)
+ * File: sw.js (v20261203b)
  * 
  * Mendukung Web Notification API & PWA pada Mobile Browser (Android & iOS)
  * ============================================================================
  */
 
-const CACHE_NAME = "suka-latte-cache-v20261203a";
+const CACHE_NAME = "suka-latte-cache-v20261203b";
 
 self.addEventListener("install", (event) => {
   self.skipWaiting();
